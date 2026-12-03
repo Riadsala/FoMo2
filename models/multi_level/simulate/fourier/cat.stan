@@ -8,6 +8,9 @@
 // (first_item_weight()): the stationary distribution of b_v.
 //
 // Multi-level: per-person effects on every term (always non-centred here).
+// Groups of people (G; 1: none): population values per condition x group,
+// each person's effects centred on their own group's; between-person SDs
+// per condition, shared by the groups (as the fit model).
 //
 // Simulates selection sequences Q from the priors (model block), or from a
 // fit's draws (generate_quantities()). Parameters are declared in the same
@@ -26,6 +29,8 @@ data {
   int <lower = 1> L; // people
 
   array[T] int<lower = 1, upper = L> z; // person of each trial
+  int<lower = 1> G; // groups of people (1: none)
+  array[L] int<lower = 1, upper = G> group; // each person's group
   array[T] int<lower = 1, upper = K> X; // condition
   array[T] int<lower = 1> s; // items per trial
 
@@ -38,14 +43,14 @@ data {
 
   // priors (or values to simulate from)
 
-  // priors: transition matrices
-  array[K] matrix[n_classes, n_classes] b_v_pr;
+  // means per condition x group, SDs per condition. Transition matrices
+  array[K, G] matrix[n_classes, n_classes] b_v_pr;
   real<lower = 0> b_v_sd;
   // distance
-  vector<lower = 0>[K] rho_delta_mu;
+  matrix<lower = 0>[K, G] rho_delta_mu;
   vector<lower = 0>[K] rho_delta_sd;
   // relative direction
-  vector[K] rho_psi_mu;
+  matrix[K, G] rho_psi_mu;
   vector<lower = 0>[K] rho_psi_sd;
 
   // harmonics to fit, e.g. {1, 2, 4} (n_harmonics: Stan needs data array
@@ -60,7 +65,7 @@ data {
   vector[K] dir_offset; // absolute-direction offset per condition (radians)
 
   // absolute direction
-  matrix[K, n_coef] fourier_coef_mu;
+  array[K] matrix[G, n_coef] fourier_coef_mu;
   vector[n_coef] fourier_coef_sd;
 
   // priors: between-person SDs
@@ -74,17 +79,17 @@ transformed data {
   int H2 = n_coef; // width of fourier_coef: cos (and sin) per harmonic
   if (n_coef != fourier_n_coef(has_sin)) reject("n_coef must be n_harmonics + sum(has_sin)");
 
-  array[K, n_classes] vector[n_classes - 1] b_v_mean;
-  b_v_mean = compute_b_v_mean(b_v_pr, n_classes);
+  array[K, G, n_classes] vector[n_classes - 1] b_v_mean = compute_b_v_mean(b_v_pr, n_classes);
+  array[G] int n_in_group = group_sizes(group, G); // checks every group has people
 
 }
 
 parameters {
-  // fixed effects
-  array[K] real<lower = 0> rho_delta; // distance
-  array[K] real rho_psi; // relative direction
-  matrix[K, H2] fourier_coef; // absolute direction
-  array[K, n_classes] vector[n_classes - 1] b_v_logodds; // class transitions: log-odds against the last class
+  // fixed effects, per condition x group
+  array[K] row_vector<lower = 0>[G] rho_delta; // distance
+  array[K] row_vector[G] rho_psi; // relative direction
+  array[K] matrix[G, H2] fourier_coef; // absolute direction
+  array[K, G, n_classes] vector[n_classes - 1] b_v_logodds; // class transitions: log-odds against the last class
 
   // same order as the fit model's parameters: generate_quantities() reads
   // them by position
@@ -98,13 +103,13 @@ parameters {
   matrix<lower = 0>[K, H2] sigma_u_fourier_coef;
 
   // per-person values
-  array[K, L, n_classes] vector<offset = person_offset(b_v_logodds, L, 0),
+  array[K, L, n_classes] vector<offset = person_offset(b_v_logodds, group, 0),
                                 multiplier = person_multiplier(sigma_u_v, L, 0)>[n_classes - 1] u_logit_v;
-  array[K] vector<offset = person_offset(to_vector(rho_delta), L, 0),
+  array[K] vector<offset = person_offset(rho_delta, group, 0),
                   multiplier = person_multiplier(sigma_u_delta, L, 0)>[L] u_delta;
-  array[K] vector<offset = person_offset(to_vector(rho_psi), L, 0),
+  array[K] vector<offset = person_offset(rho_psi, group, 0),
                   multiplier = person_multiplier(sigma_u_psi, L, 0)>[L] u_psi;
-  array[K, H2] vector<offset = person_offset(fourier_coef, L, 0),
+  array[K, H2] vector<offset = person_offset(fourier_coef, group, 0),
                       multiplier = person_multiplier(sigma_u_fourier_coef, L, 0)>[L] u_fourier_coef;
 
 }
@@ -112,7 +117,7 @@ parameters {
 transformed parameters {
   // class-transition probabilities, as in the single-level models: row c1
   // is a simplex over the next class, after an item of class c1
-  array[K, n_classes] simplex[n_classes] b_v = logodds_to_simplex(b_v_logodds);
+  array[K, G, n_classes] simplex[n_classes] b_v = logodds_to_simplex(b_v_logodds);
 
   // per-person transition matrices
   array[K, L, n_classes] simplex[n_classes] u_v;
@@ -131,15 +136,15 @@ model {
   // priors: transition matrices
   for (k in 1:K)
     for (c1 in 1:n_classes) {
-      b_v_logodds[k, c1] ~ normal(b_v_mean[k, c1], b_v_sd);
+      for (g in 1:G) b_v_logodds[k, g, c1] ~ normal(b_v_mean[k, g, c1], b_v_sd);
       sigma_u_v[k, c1] ~ exponential(sd_v_lambda);
     }
 
-  rho_delta ~ normal(rho_delta_mu, rho_delta_sd);
-  rho_psi   ~ normal(rho_psi_mu,   rho_psi_sd);
-
   for (k in 1:K) {
-    to_vector(fourier_coef[k,]) ~ normal(to_vector(fourier_coef_mu[k,]), fourier_coef_sd);
+    rho_delta[k] ~ normal(rho_delta_mu[k], rho_delta_sd[k]);
+    rho_psi[k]   ~ normal(rho_psi_mu[k],   rho_psi_sd[k]);
+    for (g in 1:G)
+      fourier_coef[k][g] ~ normal(fourier_coef_mu[k][g], fourier_coef_sd');
   }
 
   // priors: between-person SDs
@@ -154,16 +159,16 @@ model {
 
   // per-person values around the population values (centred or not: see their
   // offset/multiplier)
-  for (k in 1:K) u_delta[k] ~ normal(rho_delta[k], sigma_u_delta[k]);
-  for (k in 1:K) u_psi[k] ~ normal(rho_psi[k], sigma_u_psi[k]);
+  for (k in 1:K) u_delta[k] ~ normal(rho_delta[k, group], sigma_u_delta[k]);
+  for (k in 1:K) u_psi[k] ~ normal(rho_psi[k, group], sigma_u_psi[k]);
   for (k in 1:K)
     for (d in 1:H2)
-      u_fourier_coef[k, d] ~ normal(fourier_coef[k, d], sigma_u_fourier_coef[k, d]);
+      u_fourier_coef[k, d] ~ normal(fourier_coef[k][group, d], sigma_u_fourier_coef[k, d]);
 
   for (k in 1:K)
     for (l in 1:L)
       for (c1 in 1:n_classes)
-        u_logit_v[k, l, c1] ~ normal(b_v_logodds[k, c1], sigma_u_v[k, c1]);
+        u_logit_v[k, l, c1] ~ normal(b_v_logodds[k, group[l], c1], sigma_u_v[k, c1]);
 
 }
 

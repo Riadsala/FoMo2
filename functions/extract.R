@@ -15,14 +15,18 @@ extract_post <- function(fit, found, stim = NULL, accuracy_exclude = "first_and_
   # keep_for_accuracy())
   cond_labels <- levels(found$condition)
   vars <- fit_variables(fit)
+  # groups of people (a between-person factor): with more than one, every
+  # condition label becomes a condition x group cell (label_cell()), so the
+  # plots show each cell, and the tables get a group column
+  groups <- group_info(found, stim)
 
-  random_effects <- extract_random_effects(fit, vars, cond_labels)
+  random_effects <- extract_random_effects(fit, vars, cond_labels, groups)
 
-  list(spatial  = extract_spatial(fit, vars, cond_labels),
-       cat      = extract_cat(fit, vars, cond_labels),
+  list(spatial  = extract_spatial(fit, vars, cond_labels, groups),
+       cat      = extract_cat(fit, vars, cond_labels, groups),
        first_v  = extract_first_v(fit, vars, cond_labels),
        vonmises = extract_vonmises(fit, vars, cond_labels),
-       fourier  = extract_fourier(fit, vars, cond_labels),
+       fourier  = extract_fourier(fit, vars, cond_labels, groups),
        acc      = accuracy_by_draw(fit, found, vars, stim, accuracy_exclude),
        u        = purrr::compact(random_effects),
        sigmas   = random_effects$sigmas) |>
@@ -70,28 +74,75 @@ label_condition <- function(condition, cond_labels) {
   factor(condition, levels = seq_along(cond_labels), labels = cond_labels)
 }
 
-extract_spatial <- function(fit, vars, cond_labels) {
+# Groups of people in the data (a factor column group in found, or else in
+# stim): list(labels, person_group), the group of each person 1..L; NULL
+# with no group column or a single group
+group_info <- function(found, stim = NULL) {
+  d <- if ("group" %in% names(found)) found else if ("group" %in% names(stim)) stim else return(NULL)
+  if (nlevels(d$group) <= 1) return(NULL)
+  pg <- distinct(d, person, group) |> arrange(person)
+  stopifnot("each person must be in one group" = !anyDuplicated(pg$person),
+            "people must be numbered 1..L" = identical(pg$person, seq_len(nrow(pg))))
+  list(labels = levels(d$group), person_group = as.integer(pg$group))
+}
+
+# condition and group indices -> a factor of condition x group cells
+# ("one: A", "one: B", "two: A", ...), or of conditions without groups
+label_cell <- function(condition, group, cond_labels, groups) {
+  if (is.null(groups)) return(label_condition(condition, cond_labels))
+  cells <- as.vector(t(outer(cond_labels, groups$labels, paste, sep = ": ")))
+  factor(paste(cond_labels[condition], groups$labels[group], sep = ": "), levels = cells)
+}
+
+# the index names of population-level variables: index_names, with a group
+# index after the condition in models with groups of people (rho_delta[k,
+# g], ...), which fits from before groups (Dec 2026) don't have
+pop_index_names <- function(vars, index_names) {
+  n <- str_count(str_extract(vars[1], "\\[.*\\]"), ",") + 1
+  if (n == length(index_names) + 1) append(index_names, "group", after = 1) else index_names
+}
+
+# tidy_fomo_draws() of population-level variables, with the condition
+# labelled as a cell (label_cell()), and a group column with groups
+tidy_pop_draws <- function(fit, vars, index_names, cond_labels, groups) {
+  idx <- pop_index_names(vars, index_names)
+  d <- tidy_fomo_draws(fit, vars, idx)
+  if (!"group" %in% idx) d$group <- 1L
+  d <- mutate(d, condition_index = condition,
+              condition = label_cell(condition, group, cond_labels, groups))
+  if (is.null(groups)) select(d, -group) else mutate(d, group = factor(groups$labels[group], levels = groups$labels))
+}
+
+# per-person tables: the condition as the person's condition x group cell,
+# and a group column, with groups
+label_person_cell <- function(d, cond_labels, groups) {
+  if (is.null(groups)) return(mutate(d, condition = label_condition(condition, cond_labels)))
+  g <- groups$person_group[as.integer(as.character(d$person))]
+  mutate(d, condition = label_cell(condition, g, cond_labels, groups),
+         group = factor(groups$labels[g], levels = groups$labels))
+}
+
+extract_spatial <- function(fit, vars, cond_labels, groups = NULL) {
 
   vars_c <- vars[str_detect(vars, "rho_delta|rho_psi")]
 
-  tidy_fomo_draws(fit, vars_c, "condition") |>
-    mutate(condition = label_condition(condition, cond_labels),
-           dist = factor(dist)) |>
-    select(.draw, value, condition, parameter, dist)
+  tidy_pop_draws(fit, vars_c, "condition", cond_labels, groups) |>
+    mutate(dist = factor(dist)) |>
+    select(.draw, value, condition, any_of("group"), parameter, dist)
 }
 
-extract_cat <- function(fit, vars, cond_labels) {
+extract_cat <- function(fit, vars, cond_labels, groups = NULL) {
 
   # class-transition probabilities: b_v[k, c1] (and the prior draws,
-  # pr_b_v) is a simplex over the next class, at both levels
+  # pr_b_v) is a simplex over the next class, at both levels (b_v[k, g,
+  # c1] with groups of people)
   vars_c <- vars[str_detect(vars, "^(pr_)?b_v\\[")]
   if (length(vars_c) == 0) return(NULL)
 
-  tidy_fomo_draws(fit, vars_c, c("condition", "prev_class", "class")) |>
-    mutate(condition = label_condition(condition, cond_labels),
-           prev_class = factor(prev_class),
+  tidy_pop_draws(fit, vars_c, c("condition", "prev_class", "class"), cond_labels, groups) |>
+    mutate(prev_class = factor(prev_class),
            class = factor(class)) |>
-    select(.draw, parameter, condition, prev_class, dist, class, value) |>
+    select(.draw, parameter, condition, any_of("group"), prev_class, dist, class, value) |>
     arrange(.draw, dist, condition, prev_class, class)
 }
 
@@ -168,7 +219,7 @@ label_fourier_coef <- function(draws, terms) {
     select(-j)
 }
 
-extract_fourier <- function(fit, vars, cond_labels) {
+extract_fourier <- function(fit, vars, cond_labels, groups = NULL) {
 
   # Fourier coefficients (and their prior draws): {cos, sin} per harmonic
   # (cos only for cos_only harmonics) and condition, used directly as an additive log-weight on
@@ -180,11 +231,10 @@ extract_fourier <- function(fit, vars, cond_labels) {
   terms <- get_fourier_terms(fit, vars)
   offset <- get_dir_offset(fit, vars)
 
-  tidy_fomo_draws(fit, vars_f, c("condition", "j")) |>
+  tidy_pop_draws(fit, vars_f, c("condition", "j"), cond_labels, groups) |>
     label_fourier_coef(terms) |>
-    mutate(offset = offset[pmin(condition, length(offset))],
-           condition = label_condition(condition, cond_labels)) |>
-    select(.draw, condition, harmonic, term, dist, value, offset)
+    mutate(offset = offset[pmin(condition_index, length(offset))]) |>
+    select(.draw, condition, any_of("group"), harmonic, term, dist, value, offset)
 }
 
 direction_labels <- function(n) {
@@ -196,14 +246,16 @@ direction_labels <- function(n) {
             .default   = paste0(k, "*pi/", n / 2))
 }
 
-extract_random_effects <- function(fit, vars, cond_labels) {
+extract_random_effects <- function(fit, vars, cond_labels, groups = NULL) {
 
-  list(spatial  = extract_u_spatial(fit, vars, cond_labels),
+  # per-person values labelled by their person's condition x group cell
+  # (with groups); the SDs by condition (shared by the groups)
+  list(spatial  = extract_u_spatial(fit, vars, cond_labels, groups),
        sigmas   = extract_sigmas(fit, vars, cond_labels),
        vonmises = extract_u_vonmises(fit, vars, cond_labels),
-       fourier  = extract_u_fourier(fit, vars, cond_labels),
-       cat      = extract_u_cat(fit, vars, cond_labels),
-       first_v  = extract_u_first_v(fit, vars, cond_labels))
+       fourier  = extract_u_fourier(fit, vars, cond_labels, groups),
+       cat      = extract_u_cat(fit, vars, cond_labels, groups),
+       first_v  = extract_u_first_v(fit, vars, cond_labels, groups))
 }
 
 extract_sigmas <- function(fit, vars, cond_labels) {
@@ -225,7 +277,7 @@ extract_sigmas <- function(fit, vars, cond_labels) {
     select(.draw, parameter, condition, index, dist, value)
 }
 
-extract_u_spatial <- function(fit, vars, cond_labels) {
+extract_u_spatial <- function(fit, vars, cond_labels, groups = NULL) {
 
   vars_r <- vars[str_detect(vars, "^u_(psi|delta)\\[")]
   if (length(vars_r) == 0) return(NULL)
@@ -233,8 +285,8 @@ extract_u_spatial <- function(fit, vars, cond_labels) {
   # one column per parameter: rho_delta, rho_psi
   tidy_fomo_draws(fit, vars_r, c("condition", "person")) |>
     mutate(parameter = str_replace(parameter, "^u_", "rho_"),
-           condition = label_condition(condition, cond_labels),
            person = factor(person)) |>
+    label_person_cell(cond_labels, groups) |>
     select(-dist) |>
     pivot_wider(names_from = parameter, values_from = value)
 }
@@ -256,7 +308,7 @@ extract_u_vonmises <- function(fit, vars, cond_labels) {
     select(.draw, condition, k, person, theta = value, phi)
 }
 
-extract_u_fourier <- function(fit, vars, cond_labels) {
+extract_u_fourier <- function(fit, vars, cond_labels, groups = NULL) {
 
   # per-person Fourier coefficients, labelled as in extract_fourier()
   vars_f <- vars[str_detect(vars, "^u_fourier_coef\\[")]
@@ -264,12 +316,12 @@ extract_u_fourier <- function(fit, vars, cond_labels) {
 
   tidy_fomo_draws(fit, vars_f, c("condition", "j", "person")) |>
     label_fourier_coef(get_fourier_terms(fit, vars)) |>
-    mutate(person = factor(person),
-           condition = label_condition(condition, cond_labels)) |>
-    select(.draw, person, condition, harmonic, term, value)
+    mutate(person = factor(person)) |>
+    label_person_cell(cond_labels, groups) |>
+    select(.draw, person, condition, any_of("group"), harmonic, term, value)
 }
 
-extract_u_first_v <- function(fit, vars, cond_labels) {
+extract_u_first_v <- function(fit, vars, cond_labels, groups = NULL) {
 
   # per-person first-selection class weights: u_first_v, the stationary
   # distribution of each person's transition matrix (probabilities)
@@ -278,12 +330,12 @@ extract_u_first_v <- function(fit, vars, cond_labels) {
 
   tidy_fomo_draws(fit, vars_i, c("condition", "person", "class")) |>
     mutate(person = factor(person),
-           class = factor(class),
-           condition = label_condition(condition, cond_labels)) |>
-    select(.draw, person, condition, class, value)
+           class = factor(class)) |>
+    label_person_cell(cond_labels, groups) |>
+    select(.draw, person, condition, any_of("group"), class, value)
 }
 
-extract_u_cat <- function(fit, vars, cond_labels) {
+extract_u_cat <- function(fit, vars, cond_labels, groups = NULL) {
 
   vars_c <- vars[str_detect(vars, "^u_v\\[")]
   if (length(vars_c) == 0) return(NULL)
@@ -291,9 +343,9 @@ extract_u_cat <- function(fit, vars, cond_labels) {
   tidy_fomo_draws(fit, vars_c, c("condition", "person", "prev_class", "class")) |>
     mutate(person = factor(person),
            class = factor(class),
-           prev_class = factor(prev_class),
-           condition = label_condition(condition, cond_labels)) |>
-    select(.draw, person, condition, prev_class, class, dist, value)
+           prev_class = factor(prev_class)) |>
+    label_person_cell(cond_labels, groups) |>
+    select(.draw, person, condition, any_of("group"), prev_class, class, dist, value)
 }
 
 # post$acc: accuracy_by_draw(), the accuracy per

@@ -73,6 +73,20 @@ prep_stan_list <- function(stim, sim_params = NULL, found = NULL, priors = NULL,
   # likely, so the classes have no weights of their own. A simpler
   # alternative to the full matrix, for model comparison. No simulate model.
   #
+  # Groups of people (a between-person factor, e.g. patients and controls):
+  # a factor column stim$group, constant within each person (as
+  # generate_stim(n_groups = ) makes). Every person still does every
+  # condition. The population values are then per condition x group
+  # (rho_delta[k, g], b_v[k, g, ...], ...), each person's effects centred on
+  # their own group's, and the between-person SDs per condition, shared by
+  # the groups. Multi-level Fourier spatial and cat models only, so far; there, data
+  # without a group column is one group (G = 1), the same model as before.
+  # To simulate groups that differ, sim_params$groups: a list with one
+  # entry per group (in group order), each a list of the sim_params that
+  # differ for that group, e.g. groups = list(list(), list(rho_delta_mu =
+  # 1.5)); everything else comes from the shared entries. Between-person
+  # variation (sd_lambda) is shared, so it can't be set per group.
+  #
   # save_selections (fitting only): FALSE (default)
   # leaves P, W and loglik out of the fit (size-0 arrays) and keeps only
   # the per-trial log_lik that loo needs; predict_fomo() gets them
@@ -153,9 +167,32 @@ prep_stan_list <- function(stim, sim_params = NULL, found = NULL, priors = NULL,
               "symmetric_v is Fourier only (so far)" = directional_model == "fourier")
   }
 
+  # groups of people: models that have them always get G and group (G = 1
+  # without a group column)
+  grouped <- dims$multi_level && directional_model == "fourier" && !symmetric_v
+  G <- if ("group" %in% names(stim)) nlevels(stim$group) else 1L
+  if (G > 1 && !grouped) {
+    stop("groups of people (stim$group) are only in the multi-level Fourier spatial and cat models, so far",
+         call. = FALSE)
+  }
+  if (!is.null(sim_params$groups) && !grouped) {
+    stop("sim_params$groups: groups of people are only in the multi-level Fourier spatial and cat models, so far",
+         call. = FALSE)
+  }
+  if (grouped) {
+    person_group <- if (G > 1) {
+      distinct(stim, person, group) |> arrange(person) |> pull(group) |> as.integer()
+    } else {
+      rep(1L, stanlist$L)
+    }
+    stanlist <- append(stanlist, list(G = as.integer(G), group = as.array(person_group)))
+  }
+
   pr <- default_prior_list(read_default_priors(priors), dims, directional_model,
                            harmonics, item_features)
-  if (!is.null(sim_params)) {
+  if (grouped) {
+    pr <- group_prior_list(pr, sim_params, G, dims, directional_model, item_features)
+  } else if (!is.null(sim_params)) {
     pr <- set_sim_params(pr, sim_params, dims, directional_model, item_features)
   }
   stanlist <- append(stanlist, pr)
@@ -290,7 +327,7 @@ set_sim_params <- function(pr, sp, dims, directional_model, item_features) {
     c("fourier_coef_mu", "fourier_coef_sd")
   item_names <- if (item_features == "cat") c("b_v_pr", "b_v_sd")
   allowed <- c("rho_delta_mu", "rho_delta_sd", "rho_psi_mu", "rho_psi_sd",
-               dir_names, item_names, "sd_lambda")
+               dir_names, item_names, "sd_lambda", "groups")
   unknown <- setdiff(names(sp), allowed)
   if (length(unknown) > 0) {
     stop("sim_params entries not used by this model (", directional_model, ", ", item_features,
@@ -368,6 +405,57 @@ set_sim_params <- function(pr, sp, dims, directional_model, item_features) {
   }
 
   pr
+}
+
+group_prior_list <- function(pr, sp, G, dims, directional_model, item_features) {
+  # The priors (or the values to simulate from) of a model with groups of
+  # people: the population means per condition x group, from each group's
+  # own set_sim_params() (sp$groups[[g]] over the shared sp), or the
+  # fitting priors repeated for every group. Everything else (the SDs,
+  # sd_lambda) is shared by the groups. Shapes, as the models declare
+  # them: rho_delta_mu, rho_psi_mu K x G; fourier_coef_mu K x G x n_coef;
+  # b_v_pr K x G x n_classes x n_classes
+
+  groups <- sp$groups
+  if (!is.null(groups)) {
+    stopifnot("sim_params$groups must be a list of one list per group" =
+              is.list(groups) && all(map_lgl(groups, is.list)))
+    if (length(groups) != G) {
+      stop("sim_params$groups has ", length(groups), " entries, but the data have ", G,
+           " group(s): one per group, in group order (list() for a group with nothing different)",
+           call. = FALSE)
+    }
+    shared_only <- c("sd_lambda", "rho_delta_sd", "rho_psi_sd", "fourier_coef_sd", "log_theta_sd", "b_v_sd")
+    per_group <- intersect(unlist(map(groups, names)), shared_only)
+    if (length(per_group) > 0) {
+      stop("sim_params$groups: ", paste(per_group, collapse = ", "),
+           " can't differ between groups (between-person SDs and the *_sd entries are shared)",
+           call. = FALSE)
+    }
+  }
+
+  by_group <- map(seq_len(G), function(g) {
+    if (is.null(sp)) return(pr)
+    sp_g <- utils::modifyList(sp[names(sp) != "groups"], groups[[g]] %||% list())
+    # the messages about defaults once, for the first group
+    run <- \() set_sim_params(pr, sp_g, dims, directional_model, item_features)
+    if (g == 1) run() else suppressMessages(run())
+  })
+
+  K <- dims$K
+  out <- by_group[[1]]
+  out$rho_delta_mu <- matrix(map(by_group, "rho_delta_mu") |> unlist(), nrow = K, ncol = G)
+  out$rho_psi_mu <- matrix(map(by_group, "rho_psi_mu") |> unlist(), nrow = K, ncol = G)
+  fc <- array(0, dim = c(K, G, dims$n_coef))
+  for (g in seq_len(G)) fc[, g, ] <- by_group[[g]]$fourier_coef_mu
+  out$fourier_coef_mu <- fc
+  if (item_features == "cat") {
+    n <- dims$n_classes
+    bv <- array(0, dim = c(K, G, n, n))
+    for (g in seq_len(G)) for (k in seq_len(K)) bv[k, g, , ] <- by_group[[g]]$b_v_pr[[k]]
+    out$b_v_pr <- bv
+  }
+  out
 }
 
 describe_default <- function(x) {

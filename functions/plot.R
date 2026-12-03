@@ -725,7 +725,8 @@ panel_direction_densities <- function(post, groundtruth) {
     scale_x_continuous(breaks = scales::breaks_pretty(n = 3))
   if (is.null(groundtruth$fourier_coef_mu)) return(plt)
 
-  plt + geom_vline(data = groundtruth_as_post(groundtruth, post)$fourier,
+  truth <- groundtruth$tables$fourier %||% groundtruth_as_post(groundtruth, post)$fourier
+  plt + geom_vline(data = truth,
                    aes(xintercept = value, colour = condition), linetype = TRUTH_LINE$linetype,
                    linewidth = TRUTH_LINE$linewidth, alpha = TRUTH_LINE$alpha)
 }
@@ -809,7 +810,8 @@ add_groundtruth <- function(plt, groundtruth, params, cond_labels) {
 
   if (is.null(groundtruth)) return(plt)
 
-  truth <- groundtruth_tables(groundtruth, cond_labels)[[params]]
+  # with groups of people, the per-cell values (groundtruth_from_sim())
+  truth <- groundtruth$tables[[params]] %||% groundtruth_tables(groundtruth, cond_labels)[[params]]
   line_aes <- if ("condition" %in% names(truth)) aes(xintercept = value, colour = condition) else aes(xintercept = value)
 
   plt + geom_vline(data = truth, line_aes, linetype = TRUTH_LINE$linetype,
@@ -827,6 +829,32 @@ add_hpdi_ribbons <- function(plt, summary) {
   plt +
     geom_ribbon(data = wide, aes(ymin = .lower, ymax = .upper), alpha = 0.15, colour = NA) +
     geom_ribbon(data = narrow, aes(ymin = .lower, ymax = .upper), alpha = 0.3, colour = NA)
+}
+
+#' Group differences (group_differences()): posterior medians and 53% /
+#' 97% HPDIs per condition, one panel per parameter, with no difference
+#' (0) dashed and, with truth (group_differences() of a simulation), the
+#' true differences as black squares
+#'
+#' @param diffs Output of group_differences()
+#' @param truth Optional true differences, in the same format
+#' @param parameters Optional: just these parameters (e.g. c("rho_delta",
+#'   "h1 cos"))
+plot_group_differences <- function(diffs, truth = NULL, parameters = NULL) {
+  if (!is.null(parameters)) {
+    diffs <- filter(diffs, parameter %in% parameters)
+    if (!is.null(truth)) truth <- filter(truth, parameter %in% parameters)
+  }
+
+  fomo_ggplot(diffs, aes(value, condition, colour = condition)) +
+    geom_vline(xintercept = 0, linetype = "dashed", alpha = 0.5) +
+    stat_interval(.width = FOMO_HPDI_WIDTHS, point_interval = "median_hdci", alpha = 0.6) +
+    facet_wrap(~parameter, scales = "free_x") +
+    labs(x = paste("difference,", paste(unique(diffs$contrast), collapse = ", ")), y = NULL) +
+    guides(colour = "none") -> plt
+
+  if (is.null(truth)) return(plt)
+  plt + geom_point(data = truth, colour = "black", shape = 0, size = 3)
 }
 
 #' The loo difference between two models by condition

@@ -117,16 +117,46 @@ parameter_draws <- function(fit, mod, sl) {
   old_direction <- !is.null(sizes$u_psi) && is.null(sizes$m_psi) && is.null(sizes$centred_rho_psi)
   if ("m_psi" %in% model_pars && old_direction) {
     draws <- posterior::bind_draws(draws, direction_parameters(fit, sl), along = "variable")
-    # in CmdStan's order, which generated quantities check: parameters as
-    # declared, each one's elements column-major (first index fastest)
-    vars <- posterior::variables(draws)
-    base <- str_remove(vars, "\\[.*")
-    idx <- str_split(coalesce(str_match(vars, "\\[(.*)\\]")[, 2], ""), ",")
-    depth <- max(lengths(idx))
-    keys <- map(rev(seq_len(depth)), \(j) map_int(idx, \(x) coalesce(as.integer(x[j]), 0L)))
-    draws <- posterior::subset_draws(draws, variable = vars[do.call(order, c(list(match(base, model_pars)), keys))])
+  }
+  # a fit from before groups of people (Dec 2026), for a model that has
+  # them: its population parameters are group 1 of G = 1
+  renamed <- add_group_index(draws, mod)
+  if (old_direction || !identical(posterior::variables(renamed), posterior::variables(draws))) {
+    draws <- order_like_cmdstan(renamed, model_pars)
   }
   recentre_sum_to_zero(draws)
+}
+
+# draws' variables in CmdStan's order, which generated quantities check:
+# parameters as declared (model_pars), each one's elements column-major
+# (first index fastest)
+order_like_cmdstan <- function(draws, model_pars) {
+  vars <- posterior::variables(draws)
+  base <- str_remove(vars, "\\[.*")
+  idx <- str_split(coalesce(str_match(vars, "\\[(.*)\\]")[, 2], ""), ",")
+  depth <- max(lengths(idx))
+  keys <- map(rev(seq_len(depth)), \(j) map_int(idx, \(x) coalesce(as.integer(x[j]), 0L)))
+  posterior::subset_draws(draws, variable = vars[do.call(order, c(list(match(base, model_pars)), keys))])
+}
+
+# Draws from a fit without groups of people, for a model with them (G =
+# 1): the population parameters that are now per condition x group get a
+# group index 1 after the condition (rho_delta[k] -> rho_delta[k,1],
+# b_v_logodds[k,c,j] -> b_v_logodds[k,1,c,j], ...). Exact: G = 1 is the
+# same model. Draws that already have it are returned unchanged
+add_group_index <- function(draws, mod) {
+  pars <- mod$variables()$parameters
+  grouped <- c("rho_delta", "rho_psi", "fourier_coef", "b_v_logodds", "m_psi", "eta_psi",
+               "centred_rho_psi", "m_fc", "eta_fc", "centred_fourier_coef")
+  vars <- posterior::variables(draws)
+  base <- str_remove(vars, "\\[.*")
+  n_idx <- str_count(vars, ",") + 1
+  add <- base %in% intersect(grouped, names(pars)) &
+    n_idx == map_int(base, \(b) pars[[b]]$dimensions %||% NA_integer_) - 1
+  if (!any(add, na.rm = TRUE)) return(draws)
+  vars[which(add)] <- str_replace(vars[which(add)], "\\[(\\d+)", "[\\1,1")
+  posterior::variables(draws) <- vars
+  draws
 }
 
 # Sum-to-zero vectors (zt_*, the multi-level fits' direction
@@ -409,6 +439,14 @@ init_near_prior <- function(mod, sl, chains, seed = NULL) {
   if (!is.null(seed)) withr::local_seed(seed)
 
   jitter <- function(base, dims, sd) array(rep_len(base, prod(dims)) + rnorm(prod(dims), 0, sd), dim = dims)
+  # population means -> per-person starting values, in the u_* layout: with
+  # groups of people (sl$G), each person's own group's (K x G -> K x L;
+  # K x G x D -> K x D x L); without, the means are recycled over people
+  pers <- function(mu) {
+    if (is.null(sl$G)) return(mu)
+    if (length(dim(mu)) == 3) aperm(mu[, sl$group, , drop = FALSE], c(1, 3, 2))
+    else mu[, sl$group, drop = FALSE]
+  }
 
   one_chain <- function() {
     out <- list()
@@ -421,25 +459,28 @@ init_near_prior <- function(mod, sl, chains, seed = NULL) {
         log_theta = jitter(sl$log_theta_mu, d, 0.1),
         fourier_coef = jitter(sl$fourier_coef_mu, d, 0.05),
         # person values (multi-level models) start near the population's
-        u_delta = pmax(jitter(sl$rho_delta_mu, d, 0.1), 0.05),
-        u_psi = jitter(sl$rho_psi_mu, d, 0.1),
+        u_delta = pmax(jitter(pers(sl$rho_delta_mu), d, 0.1), 0.05),
+        u_psi = jitter(pers(sl$rho_psi_mu), d, 0.1),
         u_log_theta = jitter(sl$log_theta_mu, d, 0.1),
-        u_fourier_coef = jitter(sl$fourier_coef_mu, d, 0.05),
+        u_fourier_coef = jitter(pers(sl$fourier_coef_mu), d, 0.05),
         u_logit_v = jitter(0, d, 0.1),
         # multi-level fits: relative and absolute direction, centred
         # (centred_*) or in sum-to-zero form (m_*, eta_*, zt_*; Fourier fc,
         # von Mises lt). zt must sum to zero over people, so it starts at 0
         # (everyone at m)
         centred_rho_psi = jitter(sl$rho_psi_mu, d, 0.1),
-        centred_u_psi = jitter(sl$rho_psi_mu, d, 0.1),
+        centred_u_psi = jitter(pers(sl$rho_psi_mu), d, 0.1),
         centred_fourier_coef = jitter(sl$fourier_coef_mu, d, 0.05),
-        centred_u_fourier_coef = jitter(sl$fourier_coef_mu, d, 0.05),
+        centred_u_fourier_coef = jitter(pers(sl$fourier_coef_mu), d, 0.05),
         m_psi = jitter(sl$rho_psi_mu, d, 0.1),
         m_fc = jitter(sl$fourier_coef_mu, d, 0.05),
         eta_psi = jitter(0, d, 0.1),
         eta_fc = jitter(0, d, 0.1),
         zt_psi = array(0, dim = d),
         zt_fc = array(0, dim = d),
+        # with groups: zt's free values (sums to zero within each group)
+        zt_raw_psi = array(0, dim = d),
+        zt_raw_fc = array(0, dim = d),
         centred_log_theta = jitter(sl$log_theta_mu, d, 0.1),
         centred_u_log_theta = jitter(sl$log_theta_mu, d, 0.1),
         m_lt = jitter(sl$log_theta_mu, d, 0.1),
@@ -548,6 +589,25 @@ complete_stan_list <- function(sl) {
   if (!is.null(sl$n_harmonics) && is.null(sl$has_sin)) {
     sl$has_sin <- as.array(rep(1L, sl$n_harmonics))
     sl$n_coef <- 2L * sl$n_harmonics
+  }
+  # multi-level Fourier spatial and cat lists from before groups of people
+  # (Dec 2026): one group, and the population priors in the per condition x
+  # group shapes (as group_prior_list())
+  grouped <- !is.null(sl$n_harmonics) && length(unique(sl$z)) > 1 &&
+    !isTRUE(sl$symmetric_v == 1)
+  if (grouped && is.null(sl$G)) {
+    K <- sl$K
+    sl$G <- 1L
+    sl$group <- as.array(rep(1L, sl$L))
+    sl$rho_delta_mu <- matrix(sl$rho_delta_mu, K, 1)
+    sl$rho_psi_mu <- matrix(sl$rho_psi_mu, K, 1)
+    sl$fourier_coef_mu <- array(as.numeric(sl$fourier_coef_mu), dim = c(K, 1, sl$n_coef))
+    if (!is.null(sl$n_classes)) {
+      n <- sl$n_classes
+      bv <- array(0, dim = c(K, 1, n, n))
+      for (k in seq_len(K)) bv[k, 1, , ] <- sl$b_v_pr[[k]]
+      sl$b_v_pr <- bv
+    }
   }
   sl
 }

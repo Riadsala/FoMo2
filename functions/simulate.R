@@ -35,13 +35,21 @@
 #'   \code{NULL}, defaults to \code{c("one", "two", "three", "four")[1:K]}
 #'   (or \code{"cond1"}, \code{"cond2"}, ... if K > 4).
 #'   Must have length >= K.
+#' @param n_groups Integer. Number of groups of people (a between-person
+#'   factor). People are split into groups in order, as evenly as possible
+#'   (people 1..n_people / n_groups in the first, and so on); every person
+#'   still does every condition. Defaults to 1 (no groups, no group
+#'   column).
+#' @param group_labels Optional group labels (default "A", "B", ...).
 #'
 #' @return Tibble with one row per item per trial, containing columns \code{x},
-#'   \code{y}, \code{id}, \code{trial}, \code{condition}, \code{person}, and
+#'   \code{y}, \code{id}, \code{trial}, \code{condition}, \code{person},
+#'   \code{group} (a factor; only with n_groups > 1), and
 #'   \code{v} (feature values; absent for spatial-only).
 #'
 #' @seealso \code{\link{fit_fomo}}, \code{\link{sim_fomo}}
-generate_stim <- function(spec, n_trials = 1, n_people = 1, cond_labels = NULL) {
+generate_stim <- function(spec, n_trials = 1, n_people = 1, cond_labels = NULL,
+                          n_groups = 1, group_labels = NULL) {
 
   stopifnot("stimuli specification (spec) should be a list" = is.list(spec))
   v_type <- spec$v_type
@@ -87,6 +95,15 @@ generate_stim <- function(spec, n_trials = 1, n_people = 1, cond_labels = NULL) 
     cond_labels <- if (K <= 4) c("one", "two", "three", "four")[1:K] else paste0("cond", 1:K)
   }
   stim$condition <- factor(stim$condition, labels = cond_labels)
+
+  if (n_groups > 1) {
+    stopifnot("n_groups: at least one person per group" = n_people >= n_groups)
+    group_labels <- group_labels %||% LETTERS[seq_len(n_groups)]
+    stopifnot("group_labels: one per group" = length(group_labels) == n_groups)
+    # people in order, split as evenly as possible
+    person_group <- cut(seq_len(n_people), n_groups, labels = FALSE)
+    stim$group <- factor(person_group[stim$person], levels = seq_len(n_groups), labels = group_labels)
+  }
 
   stim
 }

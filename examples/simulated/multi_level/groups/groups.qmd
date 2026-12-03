@@ -1,0 +1,196 @@
+---
+title: "Multi-level model with groups of people"
+format:
+  html:
+    embed-resources: true
+    code-fold: false
+    fig-height: 2.5
+    toc: true
+    number-sections: true
+    grid:
+      margin-width: 350px
+    reference-location: margin
+    fig-cap-location: margin
+execute:
+  warning: false
+  message: false
+---
+
+Many experiments compare groups of people, such as patients and
+controls, or two age groups, as well as conditions that everyone does.
+The group is then a *between-person* factor, and the condition a
+*within-person* one. This page adds groups to the multi-level
+categorical (cat) model (see the multi-level cat example first):
+
+  - every population-level value is per condition $\times$ group: the
+    distance effect $\rho_\delta$ (`rho_delta[k, g]`), the turn effect
+    $\rho_\psi$ (`rho_psi[k, g]`), the Fourier coefficients of absolute
+    direction (`fourier_coef[k, g, j]`) and the class-transition matrix
+    $b_v$ (`b_v[k, g, c1, c]`);
+  - each person's values (`u_*`) vary around their own group's values;
+  - the between-person SDs (`sigma_u_*`) are per condition, shared by the
+    groups: the groups differ in their average, not in how much people
+    vary.
+
+The model needs one thing in the data: a factor column `group` in `stim`,
+constant within each person. `prep_stan_list()` picks it up. Data with no
+`group` column are one group, the same model as before.
+
+We simulate two groups with known parameters, fit the model, check it
+recovers them, and estimate the differences between the groups.
+
+*Note*: groups are in the multi-level Fourier spatial and cat models
+only, so far. The spatial model has the same groups, without $b_v$.
+
+Code: `groups.R`.
+
+```{r}
+#| include: false
+knitr::read_chunk("groups.R")
+```
+
+```{r load}
+```
+
+## Simulate
+
+Sixteen people in two groups of eight, $K = 2$ conditions, 10 trials per
+person and condition, on an 8 $\times$ 8 grid with a quarter of cells
+empty and two item classes. `generate_stim(n_groups = 2)` puts the first
+eight people in group A and the rest in group B.
+
+```{r stimuli}
+```
+
+The conditions differ as in the multi-level cat example. Group A has that
+example's values. Group B differs in two ways:
+
+- stronger distance attraction: $\rho_\delta$ is 1.25 and 2.0 in the two
+  conditions, against 0.75 and 1.5 in group A;
+- in condition *two*, a weaker rightward preference: the first harmonic's
+  cosine is 0.5, against 1.5.
+
+Everything else is the same in both groups: $\rho_\psi$, the absolute
+direction in condition *one*, and the class transitions. So the fit should
+find differences in those two places and none elsewhere.
+
+Values that differ between groups go in `sim_params$groups`, a list with
+one entry per group, in group order. Each entry lists only what differs
+for that group; everything else comes from the shared entries. The
+between-person SDs are shared, so `sd_lambda` can't be set per group.
+
+```{r simulate}
+```
+
+```{r fig-trial}
+#| fig-cap: "One simulated trial from each condition: items (coloured by class) and selection order."
+```
+
+```{r trial-stats}
+```
+
+We keep the simulation's values to check the estimates against: each
+condition $\times$ group cell's population values, each person's values,
+and the true differences between the groups (from the simulation's draw,
+so they include its small jitter around `simparams`):
+
+```{r groundtruth}
+```
+
+## Fit
+
+Four chains of `r n_iter` warmup and `r n_iter` sampling iterations. As in
+the multi-level cat example, no per-person effects are centred
+(`centred_params = "none"`): with 10 trials per person and condition,
+centring gives a funnel.
+
+With groups, the relative and absolute direction effects are sampled in
+sum-to-zero form within each group: each group's people's mean, and their
+deviations from it, which sum to zero within the group.
+
+```{r fit_prep}
+#| results: hide
+```
+
+```{r fit}
+#| cache: true
+#| cache.extra: !expr rlang::hash(list(sl, n_iter))
+#| results: hide
+```
+
+## Diagnostics
+
+Posterior medians and 97% HPDIs, the values the data were simulated from
+(`true`, and whether each is `inside` its HPDI), and convergence (R-hat,
+ESS). The population values have one row per condition $\times$ group;
+the between-person SDs (`sigma_u_*`), one per condition. Each person's
+values (`u_*`) are summarised in one row per parameter. About one in 33
+simulation values should fall outside its HPDI by chance.
+
+```{r fit-summary}
+#| results: asis
+```
+
+```{r fig-traces}
+#| fig-cap: "Rank plots of the five worst-mixing parameters, coloured green (good), orange (acceptable) or red (bad) by their R-hat and ESS."
+```
+
+```{r loo}
+```
+
+## Posterior
+
+Each condition $\times$ group cell ("one: A", "one: B", ...) is shown as
+its own condition, with its simulation values dashed.
+
+```{r fig-post}
+#| fig-height: 7
+#| fig-cap: "Posterior densities by condition x group. Grey bands: prior HPDIs; dashed lines: simulation values."
+```
+
+## Group differences
+
+The question a between-person factor asks: do the groups differ, and by
+how much? `group_differences()` takes each draw's difference between
+group B's population value and group A's, per condition, so the
+posterior of the difference comes directly from the posterior draws.
+
+```{r fig-differences}
+#| fig-height: 4
+#| fig-cap: "Group differences (B - A): posterior medians and 53% and 97% HPDIs per condition. Dashed: no difference; squares: the true differences."
+```
+
+```{r differences-table}
+```
+
+A difference whose interval excludes 0 is one the data support. An
+interval that includes 0 doesn't show that the groups are the same; it
+can also mean the data can't tell. The width of each interval says which.
+With eight people per group, a distance difference has to be large
+compared with the spread between people to be clear: the between-person
+SD of $\rho_\delta$ sets how far apart two groups' people overlap.
+
+## Per person
+
+Each person's estimates are pulled towards their own group's value, not
+towards a value for everyone.
+
+```{r fig-person-spatial}
+#| fig-height: 8
+#| fig-cap: "Each person's $\\rho_\\delta$ and $\\rho_\\psi$ by condition x group: posterior intervals, simulation values (squares) and the cell's population HPDIs (shaded)."
+```
+
+```{r fig-accuracy}
+#| fig-cap: "Accuracy of the model's predictions at each selection, with chance and nearest-neighbour baselines."
+```
+
+## Posterior predictive check
+
+```{r sim-posterior}
+#| cache: true
+#| cache.extra: !expr rlang::hash(list(stim, found, n_iter, n_post_draws))
+```
+
+```{r fig-sim-stats}
+#| fig-cap: "Trial statistics per person for the fitted data (x) and data simulated from the posterior (y). Points near the diagonal mean the model reproduces them."
+```

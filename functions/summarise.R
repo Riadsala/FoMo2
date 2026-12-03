@@ -56,12 +56,16 @@ fomo_variables <- function(fit, random_effects = FALSE) {
 #'   one row per value
 #' @param cond_labels Condition labels (e.g. levels(stim$condition));
 #'   otherwise conditions are numbered
+#' @param group_labels Group labels (e.g. levels(stim$group)), for models
+#'   with groups of people; otherwise groups are numbered
 #' @param width HPDI width (default: the wide FOMO_HPDI_WIDTHS, 97%)
 #' @return Invisibly, the summary: one row per parameter value
 fomo_summary <- function(fit, sim = NULL, random_effects = FALSE, variables = NULL,
-                         cond_labels = NULL, width = max(FOMO_HPDI_WIDTHS)) {
+                         cond_labels = NULL, group_labels = NULL, width = max(FOMO_HPDI_WIDTHS)) {
 
-  summary <- summarise_fit(fit, sim, variables, cond_labels, width)
+  summary <- summarise_fit(fit, sim, variables, cond_labels, width, group_labels)
+  # a group column only with groups of people (more than one)
+  group_col <- if (n_distinct(na.omit(summary$group)) > 1) "group" else NULL
   labelled <- label_components(summary, fit)
   shown <- if (random_effects || !is.null(variables)) labelled else filter(labelled, !random_effect)
   has_truth <- !is.null(sim)
@@ -79,11 +83,12 @@ fomo_summary <- function(fit, sim = NULL, random_effects = FALSE, variables = NU
 
   if (!is.null(variables)) {
     print_table(paste0(paste(variables, collapse = ", "), " (median and ", interval, ")"),
-                select(labelled, parameter, condition, person, component, all_of(estimates)))
+                select(labelled, parameter, condition, all_of(group_col), person, component, all_of(estimates)))
   } else {
     print_table(paste0(if (random_effects) "Population-level parameters" else "Fixed effects",
                        " (median and ", interval, ")"),
-                select(filter(shown, !per_person), parameter, condition, component, all_of(estimates)))
+                select(filter(shown, !per_person), parameter, condition, all_of(group_col), component,
+                       all_of(estimates)))
 
     if (any(shown$per_person)) {
       shown |>
@@ -197,7 +202,7 @@ label_components <- function(summary, fit) {
       .default = index))
 }
 
-summarise_fit <- function(fit, sim, variables, cond_labels, width) {
+summarise_fit <- function(fit, sim, variables, cond_labels, width, group_labels = NULL) {
 
   # one row per parameter value of fit: median, HPDI, R-hat, ESS, and the
   # labels parsed from its name (parameter, condition, person, index); with
@@ -226,6 +231,18 @@ summarise_fit <- function(fit, sim, variables, cond_labels, width) {
   # and u_first_v[k, l, c], where it is second (and u_v's logits,
   # u_logit_v) - and any remaining indices
   # (direction/coefficient, dimension, class) go in `index`
+  # models with groups of people (their data list has G): the population
+  # values per condition x group carry the group as their second index,
+  # moved to `group`
+  if (!is.null(attr(fit, "fomo_sl")$G)) {
+    grouped <- c("rho_delta", "rho_psi", "fourier_coef", "b_v_logodds", "b_v")
+    summary <- mutate(summary,
+                      group = if_else(parameter %in% grouped, map_int(indices, \(i) as.integer(i[2])), NA_integer_),
+                      indices = map2(indices, group, \(i, g) if (is.na(g)) i else i[-2]))
+  } else {
+    summary$group <- NA_integer_
+  }
+
   person_position <- map2_int(summary$parameter, summary$indices, function(p, i) {
     if (!str_starts(p, "u_")) return(NA_integer_)
     if (p == "u_first_v" || (p %in% c("u_v", "u_logit_v") && length(i) == 4)) return(2L)
@@ -242,6 +259,7 @@ summarise_fit <- function(fit, sim, variables, cond_labels, width) {
     select(-indices) -> summary
 
   if (!is.null(cond_labels)) summary$condition <- label_condition(summary$condition, cond_labels)
+  if (!is.null(group_labels)) summary$group <- factor(group_labels[summary$group], levels = group_labels)
 
   if (!is.null(sim)) {
     stopifnot("sim should have a single draw - use sim_fomo(..., iter = 1)" =
@@ -519,7 +537,57 @@ groundtruth_from_sim <- function(simparams, post) {
   if (!is.null(post$u$vonmises)) groundtruth$u_vonmises <- select(post$u$vonmises, -.draw)
   if (!is.null(post$u$cat)) groundtruth$u_cat <- select(post$u$cat, -.draw)
 
+  # groups of people: the population values per condition x group cell,
+  # from the simulation's draw, in the plots' format (add_groundtruth()
+  # uses these instead of simparams, which give one value per condition)
+  if ("group" %in% names(post$spatial)) {
+    one <- \(d) filter(d, dist == "posterior") |> select(-.draw, -dist)
+    groundtruth$tables <- list(
+      spatial = one(post$spatial),
+      cat = if (!is.null(post$cat)) one(post$cat) |>
+        mutate(class = paste("class", class), prev_class = paste("prev. class", prev_class)),
+      fourier = if (!is.null(post$fourier)) one(post$fourier))
+  }
+
   groundtruth
+}
+
+#' Group differences in the population values
+#'
+#' For models with groups of people: each draw's difference between every
+#' other group's population value and the reference group's, per condition
+#' (e.g. B - A for rho_delta in condition one). With a simulation's
+#' extract_post() instead of a fit's, the true differences.
+#'
+#' @param post Output of extract_post() for a fit with groups of people
+#' @param reference The group the others are compared with (default: the
+#'   first)
+#' @return Tibble with .draw, condition, contrast (e.g. "B - A"), parameter
+#'   (rho_delta, rho_psi, Fourier coefficients as e.g. "h1 cos", and for cat
+#'   models the transitions, e.g. "b_v 1 -> 2") and value
+group_differences <- function(post, reference = NULL) {
+  stopifnot("needs extract_post() of a fit with groups of people" = "group" %in% names(post$spatial))
+  ref <- reference %||% levels(post$spatial$group)[1]
+  stopifnot("reference must be one of the groups" = ref %in% levels(post$spatial$group))
+
+  # the condition without its group (cells are labelled "condition: group")
+  one <- function(d) {
+    d |>
+      filter(dist == "posterior") |>
+      mutate(condition = str_remove(as.character(condition), paste0(": ", group, "$")),
+             condition = factor(condition, levels = unique(condition))) |>
+      select(.draw, condition, group, parameter, value) |>
+      mutate(value = value - value[group == ref], .by = c(.draw, condition, parameter)) |>
+      filter(group != ref) |>
+      mutate(contrast = paste(group, "-", ref)) |>
+      select(.draw, condition, contrast, parameter, value)
+  }
+
+  bind_rows(
+    one(post$spatial),
+    if (!is.null(post$fourier)) one(mutate(post$fourier, parameter = paste(harmonic, term))),
+    if (!is.null(post$cat)) one(mutate(post$cat, parameter = paste("b_v", prev_class, "->", class)))) |>
+    mutate(parameter = factor(parameter, levels = unique(parameter)))
 }
 
 #' Simulation values in the format of extract_post()

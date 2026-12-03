@@ -126,6 +126,16 @@ verify_data <- function(stim, found = NULL, label = "data", show_notes = TRUE) {
                "): unused levels, or different classes in different conditions"))
   }
 
+  # groups of people (a between-person factor, prep_stan_list() picks it
+  # up): a factor, one group per person
+  if ("group" %in% names(stim)) {
+    add(is.factor(stim$group), "stim$group is not a factor")
+    add(!anyNA(stim$group), "NAs in stim$group")
+    add(all(levels(stim$group) %in% stim$group), "stim$group has unused levels")
+    add(all(summarise(stim, n = n_distinct(group), .by = person)$n == 1),
+        "a person is in more than one group (stim$group must be constant within each person)")
+  }
+
   # --- found
   found_trials <- NULL
   if (!is.null(found)) {
@@ -147,7 +157,7 @@ verify_data <- function(stim, found = NULL, label = "data", show_notes = TRUE) {
   }
 
   # columns carried over from stim must agree with the item they point to
-  shared <- intersect(c("person", "condition", "x", "y", "v"), names(found))
+  shared <- intersect(c("person", "condition", "group", "x", "y", "v"), names(found))
   if (length(shared) > 0 && length(problems) == 0) {
     rows <- match(paste(found$trial, found$id), paste(stim$trial, stim$id))
     for (col in shared) {

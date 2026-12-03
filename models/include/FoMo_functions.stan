@@ -463,6 +463,120 @@ array[,,] vector person_multiplier(array[,] vector sd, int L, int centred) {
   return out;
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Groups of people (between-person factor, prep_stan_list(group = )):
+// population values are per condition x group, and each person's effects
+// are centred on their own group's value, pop[k, group[l]]. The
+// between-person SDs are per condition, shared by the groups. G = 1 is
+// the model without groups.
+////////////////////////////////////////////////////////////////////////////////
+
+// people per group
+array[] int group_sizes(array[] int group, int G) {
+  array[G] int n = rep_array(0, G);
+  for (l in 1:size(group)) n[group[l]] += 1;
+  for (g in 1:G) if (n[g] == 0) reject("group ", g, " has no people");
+  return n;
+}
+
+// the people, group by group (group 1's, then group 2's, ...)
+array[] int group_members(array[] int group, int G) {
+  array[size(group)] int out;
+  int pos = 1;
+  for (g in 1:G)
+    for (l in 1:size(group))
+      if (group[l] == g) {
+        out[pos] = l;
+        pos += 1;
+      }
+  return out;
+}
+
+// a vector over people that sums to zero within each group, from the
+// L - G free values raw (each group's n - 1 in turn, through Stan's
+// sum-to-zero transform; a group of one gets 0). The ragged version of a
+// sum_to_zero_vector[L]: the transform is linear, so it needs no Jacobian
+vector group_sum_to_zero(vector raw, array[] int members, array[] int n_in_group) {
+  int L = size(members);
+  vector[L] out;
+  int pos_raw = 1;
+  int pos = 1;
+  for (g in 1:size(n_in_group)) {
+    int n = n_in_group[g];
+    if (n == 1) {
+      out[members[pos]] = 0;
+    } else {
+      vector[n] zg = sum_to_zero_constrain(segment(raw, pos_raw, n - 1));
+      for (i in 1:n) out[members[pos + i - 1]] = zg[i];
+    }
+    pos_raw += n - 1;
+    pos += n;
+  }
+  return out;
+}
+
+// person_offset() with groups: each person's own group's value
+// array[K] row_vector[G] -> array[K] vector[L] (an array of row vectors, not
+// a matrix: stanc O1 can store a matrix parameter in a layout that
+// user-defined functions can't take)
+array[] vector person_offset(array[] row_vector pop, array[] int group, int centred) {
+  int K = size(pop);
+  int L = size(group);
+  array[K] vector[L] out;
+  for (k in 1:K) for (l in 1:L) {
+    if (centred) out[k, l] = 0;
+    else out[k, l] = pop[k, group[l]];
+  }
+  return out;
+}
+
+// array[K] matrix[G, D] (direction coefficients) -> array[K, D] vector[L]
+array[,] vector person_offset(array[] matrix pop, array[] int group, int centred) {
+  int K = size(pop);
+  int D = cols(pop[1]);
+  int L = size(group);
+  array[K, D] vector[L] out;
+  for (k in 1:K) for (d in 1:D) for (l in 1:L) {
+    if (centred) out[k, d, l] = 0;
+    else out[k, d, l] = pop[k][group[l], d];
+  }
+  return out;
+}
+
+// array[K, G, n] vector[m] (transition log-odds) -> array[K, L, n] vector[m]
+array[,,] vector person_offset(array[,,] vector pop, array[] int group, int centred) {
+  int K = size(pop);
+  int n = size(pop[1, 1]);
+  int m = num_elements(pop[1, 1, 1]);
+  int L = size(group);
+  array[K, L, n] vector[m] out;
+  for (k in 1:K) for (l in 1:L) for (c in 1:n) {
+    if (centred) out[k, l, c] = rep_vector(0, m);
+    else for (j in 1:m) out[k, l, c, j] = pop[k, group[l], c, j];
+  }
+  return out;
+}
+
+// logodds_to_simplex() for every [condition, group, previous class]
+array[,,] vector logodds_to_simplex(array[,,] vector lo) {
+  int K = dims(lo)[1];
+  int G = dims(lo)[2];
+  int n = dims(lo)[3];
+  array[K, G, n] vector[n] out;
+  for (k in 1:K) for (g in 1:G) for (c1 in 1:n) out[k, g, c1] = logodds_to_simplex(lo[k, g, c1]);
+  return out;
+}
+
+// compute_b_v_mean() for every [condition, group]: array[K, G] matrix ->
+// array[K, G, n_classes] vector[n_classes - 1]
+array[,,] vector compute_b_v_mean(array[,] matrix b_v_pr, int n_classes) {
+  int K = dims(b_v_pr)[1];
+  int G = dims(b_v_pr)[2];
+  array[K, G, n_classes] vector[n_classes - 1] out;
+  for (k in 1:K) for (g in 1:G) for (c1 in 1:n_classes) out[k, g, c1] = get_logratio_mean(b_v_pr[k, g], c1);
+  return out;
+}
+
 // per-person log-odds against the last class -> probabilities
 array[,,] vector class_probs(array[,,] vector logits) {
   int K = size(logits);

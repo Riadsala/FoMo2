@@ -12,6 +12,11 @@
 // class effects non-centred (offset/multiplier); relative and absolute
 // direction in sum-to-zero form (see their parameters).
 //
+// Groups of people (prep_stan_list(group = ); G = 1: none): the population
+// values are per condition x group (rho_delta[k, g], ...), and each
+// person's effects are centred on their own group's. The between-person
+// SDs are per condition, shared by the groups.
+//
 // The likelihood uses the flat layout (../../../include/flat_functions.stan):
 // every selection after a trial's first has one column per item left in F,
 // a matrix of data with rows distance, Fourier basis (H2 rows) and turning
@@ -93,6 +98,10 @@ data {
   // person of each trial
   array[T] int<lower = 1, upper = L> z;
 
+  // groups of people (1: none) and each person's group
+  int<lower = 1> G;
+  array[L] int<lower = 1, upper = G> group;
+
   int <lower = 1, upper = N> Ns; // selections, over all trials
   array[Ns] int<lower = 1> Y; // selected item (index within its trial)
   array[Ns] int<lower = 1, upper = T> trial; // trial of each selection
@@ -112,14 +121,15 @@ data {
   int<lower = 1> n_classes;
   array[N] int<lower = 1, upper = n_classes> v;
 
-  // priors: transition matrices
-  array[K] matrix[n_classes, n_classes] b_v_pr;
+  // priors (means per condition x group, SDs per condition): transition
+  // matrices
+  array[K, G] matrix[n_classes, n_classes] b_v_pr;
   real<lower = 0> b_v_sd;
   // priors: distance
-  vector<lower = 0>[K] rho_delta_mu;
+  matrix<lower = 0>[K, G] rho_delta_mu;
   vector<lower = 0>[K] rho_delta_sd;
   // priors: relative direction
-  vector[K] rho_psi_mu;
+  matrix[K, G] rho_psi_mu;
   vector<lower = 0>[K] rho_psi_sd;
 
   // harmonics to fit, e.g. {1, 2, 4} (n_harmonics: Stan needs data array
@@ -134,7 +144,7 @@ data {
   vector[K] dir_offset; // absolute-direction offset per condition (radians)
 
   // priors: absolute direction
-  matrix[K, n_coef] fourier_coef_mu;
+  array[K] matrix[G, n_coef] fourier_coef_mu;
   vector[n_coef] fourier_coef_sd;
 
   // priors: between-person SDs
@@ -168,8 +178,11 @@ transformed data {
   array[T] int sel_start_idx = create_trial_start_idx(f, T);
 
   // prior means of b_v_logodds: log-ratios within b_v_pr's columns
-  array[K, n_classes] vector[n_classes - 1] b_v_mean;
-  b_v_mean = compute_b_v_mean(b_v_pr, n_classes);
+  array[K, G, n_classes] vector[n_classes - 1] b_v_mean = compute_b_v_mean(b_v_pr, n_classes);
+
+  // people per group, and the people group by group
+  array[G] int n_in_group = group_sizes(group, G);
+  array[L] int members = group_members(group, G);
 
   // items left at each selection, and the selected item's position among them
   array[Ns, max(s)] int avail_order = compute_availability_order(Ns, T, s, f, Y);
@@ -223,13 +236,13 @@ transformed data {
 }
 
 parameters {
-  // fixed effects
-  array[K] real<lower = 0> rho_delta; // distance
+  // fixed effects, per condition x group
+  array[K] row_vector<lower = 0>[G] rho_delta; // distance
   // relative direction (rho_psi) and absolute direction (fourier_coef:
   // {cos, sin} per harmonic, or cos only): with their per-person values below
 
   // class transitions: log-odds against the last class
-  array[K, n_classes] vector[n_classes - 1] b_v_logodds;
+  array[K, G, n_classes] vector[n_classes - 1] b_v_logodds;
   array[K, n_classes] vector<lower = 0>[n_classes - 1] sigma_u_v;
 
   // random effects
@@ -240,9 +253,9 @@ parameters {
   matrix<lower = 0>[K, H2] sigma_u_fourier_coef;
 
   // per-person values
-  array[K, L, n_classes] vector<offset = person_offset(b_v_logodds, L, centre_v),
+  array[K, L, n_classes] vector<offset = person_offset(b_v_logodds, group, centre_v),
                                 multiplier = person_multiplier(sigma_u_v, L, centre_v)>[n_classes - 1] u_logit_v;
-  array[K] vector<offset = person_offset(to_vector(rho_delta), L, centre_delta),
+  array[K] vector<offset = person_offset(rho_delta, group, centre_delta),
                   multiplier = person_multiplier(sigma_u_delta, L, centre_delta)>[L] u_delta;
 
   // relative and absolute direction, population and per-person values
@@ -256,50 +269,58 @@ parameters {
   // mean mu sits from it. The same model as non-centred u ~ normal(mu,
   // sigma), but without its ridge (mu trading off against the people's mean
   // standardised offset), so the population means mix far better (Nov
-  // 2026); and unlike centring, no funnel when sigma is small. Unused sets
-  // have size 0
-  array[centre_psi ? K : 0] real centred_rho_psi;
+  // 2026); and unlike centring, no funnel when sigma is small. With
+  // groups, the same within each group: m and eta per condition x group,
+  // with sqrt(people in the group) for sqrt(L), and zt sums to zero within
+  // each group (zt_raw_*: its L - G free values, group_sum_to_zero(); with
+  // one group, zt_* as before). Unused sets have size 0
+  matrix[centre_psi ? K : 0, G] centred_rho_psi;
   array[centre_psi ? K : 0] vector[L] centred_u_psi;
-  array[centre_psi ? 0 : K] real m_psi;
-  array[centre_psi ? 0 : K] real eta_psi;
-  array[centre_psi ? 0 : K] sum_to_zero_vector[L] zt_psi;
-  matrix[centre_direction ? K : 0, H2] centred_fourier_coef;
+  matrix[centre_psi ? 0 : K, G] m_psi;
+  matrix[centre_psi ? 0 : K, G] eta_psi;
+  array[(centre_psi || G > 1) ? 0 : K] sum_to_zero_vector[L] zt_psi;
+  array[(centre_psi || G == 1) ? 0 : K] vector[L - G] zt_raw_psi;
+  array[centre_direction ? K : 0] matrix[G, H2] centred_fourier_coef;
   array[centre_direction ? K : 0, H2] vector[L] centred_u_fourier_coef;
-  matrix[centre_direction ? 0 : K, H2] m_fc;
-  matrix[centre_direction ? 0 : K, H2] eta_fc;
-  array[centre_direction ? 0 : K, H2] sum_to_zero_vector[L] zt_fc;
+  array[centre_direction ? 0 : K] matrix[G, H2] m_fc;
+  array[centre_direction ? 0 : K] matrix[G, H2] eta_fc;
+  array[(centre_direction || G > 1) ? 0 : K, H2] sum_to_zero_vector[L] zt_fc;
+  array[(centre_direction || G == 1) ? 0 : K, H2] vector[L - G] zt_raw_fc;
 
 }
 
 transformed parameters {
   // relative and absolute direction: population and per-person values
   // (see their parameters)
-  array[K] real rho_psi;
+  matrix[K, G] rho_psi;
   array[K] vector[L] u_psi;
-  matrix[K, H2] fourier_coef;
+  array[K] matrix[G, H2] fourier_coef;
   array[K, H2] vector[L] u_fourier_coef;
   for (k in 1:K) {
     if (centre_psi) {
       rho_psi[k] = centred_rho_psi[k];
       u_psi[k] = centred_u_psi[k];
     } else {
-      rho_psi[k] = m_psi[k] - sigma_u_psi[k] * eta_psi[k] / sqrt(L);
-      u_psi[k] = m_psi[k] + sigma_u_psi[k] * zt_psi[k];
+      vector[L] zt = G == 1 ? zt_psi[k] : group_sum_to_zero(zt_raw_psi[k], members, n_in_group);
+      for (g in 1:G) rho_psi[k, g] = m_psi[k, g] - sigma_u_psi[k] * eta_psi[k, g] / sqrt(n_in_group[g]);
+      u_psi[k] = to_vector(m_psi[k, group]) + sigma_u_psi[k] * zt;
     }
     for (d in 1:H2) {
       if (centre_direction) {
-        fourier_coef[k, d] = centred_fourier_coef[k, d];
+        fourier_coef[k][, d] = centred_fourier_coef[k][, d];
         u_fourier_coef[k, d] = centred_u_fourier_coef[k, d];
       } else {
-        fourier_coef[k, d] = m_fc[k, d] - sigma_u_fourier_coef[k, d] * eta_fc[k, d] / sqrt(L);
-        u_fourier_coef[k, d] = m_fc[k, d] + sigma_u_fourier_coef[k, d] * zt_fc[k, d];
+        vector[L] zt = G == 1 ? zt_fc[k, d] : group_sum_to_zero(zt_raw_fc[k, d], members, n_in_group);
+        for (g in 1:G)
+          fourier_coef[k][g, d] = m_fc[k][g, d] - sigma_u_fourier_coef[k, d] * eta_fc[k][g, d] / sqrt(n_in_group[g]);
+        u_fourier_coef[k, d] = m_fc[k][group, d] + sigma_u_fourier_coef[k, d] * zt;
       }
     }
   }
 
   // class-transition probabilities, as in the single-level models: row c1
   // is a simplex over the next class, after an item of class c1
-  array[K, n_classes] simplex[n_classes] b_v = logodds_to_simplex(b_v_logodds);
+  array[K, G, n_classes] simplex[n_classes] b_v = logodds_to_simplex(b_v_logodds);
 
   // per-person transition matrices
   array[K, L, n_classes] simplex[n_classes] u_v;
@@ -318,15 +339,15 @@ model {
   // priors: transition matrices
   for (k in 1:K)
     for (c1 in 1:n_classes) {
-      b_v_logodds[k, c1] ~ normal(b_v_mean[k, c1], b_v_sd);
+      for (g in 1:G) b_v_logodds[k, g, c1] ~ normal(b_v_mean[k, g, c1], b_v_sd);
       sigma_u_v[k, c1] ~ exponential(sd_v_lambda);
     }
 
-  rho_delta ~ normal(rho_delta_mu, rho_delta_sd);
-  rho_psi   ~ normal(rho_psi_mu,   rho_psi_sd);
-
   for (k in 1:K) {
-    to_vector(fourier_coef[k,]) ~ normal(to_vector(fourier_coef_mu[k,]), fourier_coef_sd);
+    rho_delta[k] ~ normal(rho_delta_mu[k], rho_delta_sd[k]);
+    rho_psi[k]   ~ normal(rho_psi_mu[k],   rho_psi_sd[k]);
+    for (g in 1:G)
+      fourier_coef[k][g] ~ normal(fourier_coef_mu[k][g], fourier_coef_sd');
   }
 
   // priors: between-person SDs
@@ -341,29 +362,36 @@ model {
 
   // per-person values around the population values (centred or not: see their
   // offset/multiplier)
-  for (k in 1:K) u_delta[k] ~ normal(rho_delta[k], sigma_u_delta[k]);
+  for (k in 1:K) u_delta[k] ~ normal(rho_delta[k, group], sigma_u_delta[k]);
   // relative and absolute direction: centred, or in sum-to-zero form (the
   // same model: the change of variables from (mu, u) has a constant Jacobian)
   if (centre_psi) {
-    for (k in 1:K) u_psi[k] ~ normal(rho_psi[k], sigma_u_psi[k]);
+    for (k in 1:K) u_psi[k] ~ normal(rho_psi[k, group], sigma_u_psi[k]);
   } else {
-    eta_psi ~ std_normal();
-    for (k in 1:K) zt_psi[k] ~ std_normal();
+    to_vector(eta_psi) ~ std_normal();
+    for (k in 1:K) {
+      if (G == 1) zt_psi[k] ~ std_normal();
+      else group_sum_to_zero(zt_raw_psi[k], members, n_in_group) ~ std_normal();
+    }
   }
   if (centre_direction) {
     for (k in 1:K)
       for (d in 1:H2)
-        u_fourier_coef[k, d] ~ normal(fourier_coef[k, d], sigma_u_fourier_coef[k, d]);
+        u_fourier_coef[k, d] ~ normal(fourier_coef[k][group, d], sigma_u_fourier_coef[k, d]);
   } else {
-    to_vector(eta_fc) ~ std_normal();
-    for (k in 1:K)
-      for (d in 1:H2) zt_fc[k, d] ~ std_normal();
+    for (k in 1:K) {
+      to_vector(eta_fc[k]) ~ std_normal();
+      for (d in 1:H2) {
+        if (G == 1) zt_fc[k, d] ~ std_normal();
+        else group_sum_to_zero(zt_raw_fc[k, d], members, n_in_group) ~ std_normal();
+      }
+    }
   }
 
   for (k in 1:K)
     for (l in 1:L)
       for (c1 in 1:n_classes)
-        u_logit_v[k, l, c1] ~ normal(b_v_logodds[k, c1], sigma_u_v[k, c1]);
+        u_logit_v[k, l, c1] ~ normal(b_v_logodds[k, group[l], c1], sigma_u_v[k, c1]);
 
   // likelihood, summed over trials in parallel (reduce_sum)
 
@@ -377,16 +405,18 @@ model {
 generated quantities {
   // prior draws
 
-  array[K] real pr_rho_delta, pr_rho_psi;
-  matrix[K, H2] pr_fourier_coef;
+  matrix[K, G] pr_rho_delta, pr_rho_psi;
+  array[K] matrix[G, H2] pr_fourier_coef;
   matrix[K, H2] pr_u_fourier_coef;
-  array[K, n_classes] simplex[n_classes] pr_b_v;
+  array[K, G, n_classes] simplex[n_classes] pr_b_v;
   array[K] real pr_u_delta, pr_u_psi, pr_u_v;
 
   for (k in 1:K) {
     // fixed effects
-    pr_rho_delta[k] = normal_lower0_rng(rho_delta_mu[k], rho_delta_sd[k]);
-    pr_rho_psi[k]   = normal_rng(rho_psi_mu[k], rho_psi_sd[k]);
+    for (g in 1:G) {
+      pr_rho_delta[k, g] = normal_lower0_rng(rho_delta_mu[k, g], rho_delta_sd[k]);
+      pr_rho_psi[k, g]   = normal_rng(rho_psi_mu[k, g], rho_psi_sd[k]);
+    }
     // between-person SDs
     pr_u_delta[k] = exponential_rng(sd_delta_lambda[k]);
     pr_u_psi[k] = exponential_rng(sd_psi_lambda[k]);
@@ -394,12 +424,14 @@ generated quantities {
     for (d in 1:H2)
       pr_u_fourier_coef[k, d] = exponential_rng(sd_fourier_coef_lambda[d]);
 
-    for (d in 1:H2)
-      pr_fourier_coef[k, d] = normal_rng(fourier_coef_mu[k, d], fourier_coef_sd[d]);
+    for (g in 1:G) {
+      for (d in 1:H2)
+        pr_fourier_coef[k][g, d] = normal_rng(fourier_coef_mu[k][g, d], fourier_coef_sd[d]);
 
-    for (c1 in 1:n_classes)
-      pr_b_v[k, c1] =
-        logodds_to_simplex(to_vector(normal_rng(b_v_mean[k, c1], b_v_sd)));
+      for (c1 in 1:n_classes)
+        pr_b_v[k, g, c1] =
+          logodds_to_simplex(to_vector(normal_rng(b_v_mean[k, g, c1], b_v_sd)));
+    }
   }
 
   // for extract_post()
