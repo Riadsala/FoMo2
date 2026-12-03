@@ -5,6 +5,10 @@ proximity, movement direction and item features. R + Stan (cmdstanr)
 implementation of Clarke & Hughes (2026, *PLoS Comp Bio*), building on Clarke,
 Hunt & Hughes (2022, *PLoS Comp Bio*).
 
+## AI Disclaimer
+
+While the repository that accompanies Clarke & Hughes (2026, *PLoS Comp Bio*) is entirely human written, this repository has been extensively optimised and tested with Claude Opus. As such, it is much faster to run, but at a cost in code readability. Where relevant, we have tested that two versions of the model give comparable (often identical) posterior distributions. 
+
 ## Installation
 
 FoMo is a set of R functions and Stan models, not a package: clone or
@@ -65,13 +69,16 @@ classes.
 | `cat_sym` | as `cat`, with a symmetric transition matrix: one stay probability per condition (for model comparison; Fourier, fit only) | – | ✓ | `prep_stan_list(symmetric_v = TRUE)` |
 
 - **Directional term:** `fourier` (the default, Fourier-124: harmonics 1,
-  2 and 4) or `von_mises` (the papers' model), chosen with
-  `prep_stan_list(directional_model = )`. Fourier-124 fits better on every
-  real dataset, and faster.
+  2 and 4, with only the cosine for harmonic 4,
+  `prep_stan_list(cos_only = )`) or `von_mises` (the papers' model),
+  chosen with `prep_stan_list(directional_model = )`. Fourier-124 fits
+  better on every real dataset, and faster.
 - **Single- or multi-level:** the multi-level version (per-person random
   effects) is used automatically when the data contains more than one
-  person. By default it samples the distance and class effects centred
-  and the rest non-centred (`prep_stan_list(centred_params = )`).
+  person. By default it samples the distance and class effects centred,
+  and the turn and direction effects in sum-to-zero form (the same model
+  as non-centred, but it mixes far better)
+  (`prep_stan_list(centred_params = )`).
 - **Fit and simulate:** each model except `cat_sym` has a fit version and
   a simulate version (for simulating data and posterior predictive
   checks).
@@ -91,7 +98,7 @@ source("../../functions/set_up_FoMo.R")
 
 d    <- import_data("kristjansson2014plos")      # or the shorthand "K2014"
 sl   <- prep_stan_list(d$stim, found = d$found)   # Fourier-124, multi-level
-fit  <- fit_fomo(sl, iter = 1000)
+fit  <- fit_fomo(sl, iter = 1000, iter_warmup = 500)  # as the real-data examples
 post <- extract_post(fit, d$found, d$stim)        # tidy posterior tables
 plot_post(post)
 
@@ -113,7 +120,8 @@ attaching them: MASS's `select()` makes FoMo's functions fail, and plyr's
 ## Datasets
 
 `kristjansson2014plos` (K2014), `hughes2024rsos` (H2024), `clarke2022qjep`
-(C2022) and `tagu2022cog` (T2022; `tagu2022cog2items` with 2 classes).
+(C2022), `tagu2022cog` (T2022; `tagu2022cog2items` with 2 classes) and
+`haggouch2026acta` (H2026).
 Data format, caveats and sources: `data/README.md`.
 
 ## Repository
